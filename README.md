@@ -91,3 +91,17 @@ This site and associated documentation are proprietary to Solovault AI, Inc.
 ---
 
 **© 2024 Solovault AI. All rights reserved.**
+
+## This repository
+
+This repository is the source for the GitHub Pages site at <https://solovaultai.github.io/>, published from the `main` branch root.
+
+| Path | Contents |
+|---|---|
+| `index.md` | Site home page (uses the `default` layout) |
+| `_layouts/default.html` | Page layout |
+| `_config.yml` | Jekyll configuration (minimal theme, SEO and feed plugins) |
+| `README.md` | This file |
+| `docs/` | [Troubleshooting log](docs/troubleshooting-log.md) |
+
+GitHub Pages builds the site with Jekyll on push to `main`. The repository has no build scripts, Gemfile, or environment variables.
