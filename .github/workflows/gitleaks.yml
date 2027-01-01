@@ -1,0 +1,149 @@
+name: gitleaks
+
+on:
+  pull_request:
+  push:
+    branches:
+      - main
+
+permissions:
+  contents: read
+
+jobs:
+  gitleaks:
+    name: gitleaks
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Install gitleaks
+        env:
+          GITLEAKS_VERSION: 8.30.1
+          GITLEAKS_SHA256: 551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb
+        run: |
+          set -euo pipefail
+          archive="$RUNNER_TEMP/gitleaks.tar.gz"
+          curl --fail -sSL --retry 3 \
+            "https://github.com/gitleaks/gitleaks/releases/download/v${GITLEAKS_VERSION}/gitleaks_${GITLEAKS_VERSION}_linux_x64.tar.gz" \
+            -o "$archive"
+          echo "$GITLEAKS_SHA256  $archive" | sha256sum -c -
+          tar -xzf "$archive" -C "$RUNNER_TEMP" gitleaks
+          chmod 755 "$RUNNER_TEMP/gitleaks"
+
+      - name: Scan Git history
+        run: '"$RUNNER_TEMP/gitleaks" git . --redact=100 --no-banner --no-color'
+
+      - name: Scan current files
+        if: ${{ !cancelled() }}
+        run: |
+          set -euo pipefail
+          snapshot="$RUNNER_TEMP/gitleaks-current"
+          mkdir -p "$snapshot"
+          git archive HEAD | tar -x -C "$snapshot"
+          args=()
+          if [ -f .gitleaks.toml ]; then args+=(--config "$PWD/.gitleaks.toml"); fi
+          cd "$snapshot"
+          "$RUNNER_TEMP/gitleaks" dir . --redact=100 --no-banner --no-color "${args[@]}"
+
+      - name: Scan historical plaintext hidden by binary changes
+        if: ${{ !cancelled() }}
+        shell: bash
+        run: |
+          python3 - "$RUNNER_TEMP/gitleaks" <<'PY'
+
+          #!/usr/bin/env python3
+          """Scan historical plaintext blobs that Git patch scans can miss.
+
+          Git treats encrypted git-crypt content as binary. A transition from encrypted
+          content to plaintext is therefore omitted from normal patch output.
+          """
+          import os
+          import subprocess
+          import sys
+          import tempfile
+          from pathlib import Path
+
+          def git(*args):
+              return subprocess.check_output(["git", *args])
+
+          gitleaks = sys.argv[1] if len(sys.argv) > 1 else "gitleaks"
+
+          # Find paths that have had binary changes.
+          raw = git("log", "HEAD", "--root", "-m", "--no-renames", "--numstat", "-z", "--format=")
+          entries = raw.split(b"\0")
+          paths = set()
+          for entry in entries:
+              entry = entry.lstrip(b"\n")
+              parts = entry.split(b"\t", 2)
+              if len(parts) == 3 and parts[0] == b"-" and parts[1] == b"-":
+                  paths.add(os.fsdecode(parts[2]))
+
+          if not paths:
+              print("No binary history transitions to scan.")
+              sys.exit(0)
+
+          seen = set()
+          with tempfile.TemporaryDirectory() as tmp:
+              root = Path(tmp)
+              commits = git("rev-list", "HEAD").decode().splitlines()
+              # Enumerate historical versions only for paths with binary changes.
+              for path in sorted(paths):
+                  out = git("--literal-pathspecs", "log", "HEAD", "--root", "-m", "--no-renames",
+                            "--raw", "-z", "--no-abbrev", "--format=", "--", path)
+                  tokens = out.split(b"\0")
+                  i = 0
+                  while i < len(tokens):
+                      t = tokens[i].lstrip(b"\n")
+                      i += 1
+                      if not t.startswith(b":"):
+                          continue
+                      fields = t[1:].split()
+                      if i >= len(tokens):
+                          break
+                      filename = os.fsdecode(tokens[i])
+                      i += 1
+                      if len(fields) < 5:
+                          continue
+                      oid = fields[3].decode()
+                      mode = fields[1]
+                      if set(oid) == {"0"} or mode == b"160000":
+                          continue
+                      key = (filename, oid)
+                      if key in seen:
+                          continue
+                      seen.add(key)
+                      data = git("cat-file", "blob", oid)
+                      if data.startswith(b"\0GITCRYPT") or b"\0" in data[:8000]:
+                          continue
+                      try:
+                          data.decode("utf-8")
+                      except UnicodeDecodeError:
+                          continue
+                      dest = root / oid / filename
+                      dest.parent.mkdir(parents=True, exist_ok=True)
+                      dest.write_bytes(data)
+
+              if not any(p.is_file() for p in root.rglob("*")):
+                  print("No historical plaintext versions after binary transitions.")
+                  sys.exit(0)
+
+              # Scan each restored tree separately so allowlist paths match repository paths.
+              status = 0
+              for tree in sorted(root.iterdir()):
+                  cmd = [gitleaks, "dir", ".", "--redact=100", "--no-banner", "--no-color"]
+                  config = Path.cwd() / ".gitleaks.toml"
+                  if config.exists():
+                      cmd += ["--config", str(config)]
+                  ignore = Path.cwd() / ".gitleaksignore"
+                  if ignore.exists():
+                      cmd += ["--gitleaks-ignore-path", str(ignore)]
+                  result = subprocess.run(cmd, cwd=tree)
+                  if result.returncode:
+                      print("Historical plaintext scan failed for blob", tree.name)
+                      status = 1
+              sys.exit(status)
+          PY
